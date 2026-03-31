@@ -1,0 +1,575 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Earthquake Drone Instrument (Web)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.6.0/p5.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.6.0/addons/p5.sound.min.js"></script>
+  <style>
+    body {
+      margin: 0;
+      background: #050509;
+      color: #eee;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      overflow: hidden;
+    }
+    canvas { display: block; }
+    .ui-element { font-size: 13px; }
+  </style>
+</head>
+<body>
+<script>
+const FEED_URL = "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson";
+
+const NUM_ACTIVE_QUAKES = 4;
+const NUM_OSCS = NUM_ACTIVE_QUAKES * 2;
+const MAX_POOL_SIZE = 64;
+const BASE_FREQ = 62.64;
+
+let quakes = [];
+let quakesLoaded = false;
+let poolIndices = [];
+let poolSize = 0;
+let quakeIndexForSlot = new Array(NUM_ACTIVE_QUAKES).fill(-1);
+
+let oscs = [];
+let masterGain;
+let audioStarted = false;
+let fadingOut = false;
+let masterGainVal = 0;
+let fadeStartTime = 0;
+let fadeOutStartTime = 0;
+const FADE_IN_MS  = 10000;
+const FADE_OUT_MS = 5000;
+
+let currFreq = [], currAmp = [], currPan = [];
+let startFreq = [], startAmp = [], startPan = [];
+let targetFreq = [], targetAmp = [], targetPan = [];
+let slotGliding = [], glideStartTime = [], glideDurationMs = [];
+let nextSlotToChange = 0;
+
+let slider, sliderNorm = 0.5, masterFreqFactor = 1.0;
+let volumeSlider, volumeNorm = 0.7;
+let startButton, glideAllButton, glideOneButton;
+
+let topStripHeight = 280;
+let bottomTextHeight = 0;
+let audioUnlocked = false;
+
+function preload() {
+  loadJSON(FEED_URL, gotQuakeData, quakeLoadError);
+}
+
+function setup() {
+  createCanvas(windowWidth, windowHeight);
+  textFont("Menlo, monospace");
+  textSize(13);
+
+  masterGain = new p5.Gain();
+  masterGain.amp(0.0);
+
+  for (let i = 0; i < NUM_OSCS; i++) {
+    let osc = new p5.Oscillator("sine");
+    osc.disconnect();
+    osc.connect(masterGain);
+    osc.amp(0);
+    osc.start();
+    oscs.push({ osc });
+  }
+  masterGain.connect();
+
+  for (let s = 0; s < NUM_ACTIVE_QUAKES; s++) {
+    currFreq[s]  = [0, 0]; currAmp[s]  = [0, 0]; currPan[s]  = [0, 0];
+    startFreq[s] = [0, 0]; startAmp[s] = [0, 0]; startPan[s] = [0, 0];
+    targetFreq[s]= [0, 0]; targetAmp[s]= [0, 0]; targetPan[s]= [0, 0];
+    slotGliding[s] = false; glideStartTime[s] = 0; glideDurationMs[s] = 5000;
+  }
+
+  if (quakesLoaded && quakes.length > 0) { buildPool(); initActiveQuakes(); }
+  createUI();
+  layoutUI();
+}
+
+function windowResized() {
+  resizeCanvas(windowWidth, windowHeight);
+  layoutUI();
+}
+
+function gotQuakeData(data) {
+  if (data && data.features && data.features.length > 0) {
+    quakes = data.features;
+    quakesLoaded = true;
+    console.log("Loaded quakes:", quakes.length);
+  } else {
+    quakes = []; quakesLoaded = false;
+  }
+}
+
+function quakeLoadError(err) {
+  console.log("Error loading quake data:", err);
+  quakes = []; quakesLoaded = false;
+}
+
+function createUI() {
+  slider = createSlider(0, 100, 50);
+  slider.addClass("ui-element");
+  volumeSlider = createSlider(0, 100, 70);
+  volumeSlider.addClass("ui-element");
+
+  startButton    = createButton("START AUDIO");
+  glideAllButton = createButton("GLIDE ALL");
+  glideOneButton = createButton("GLIDE ONE");
+
+  [startButton, glideAllButton, glideOneButton].forEach(btn => {
+    btn.addClass("ui-element");
+    btn.style("background", "#303050");
+    btn.style("color", "#fff");
+    btn.style("border", "1px solid #888");
+    btn.style("border-radius", "8px");
+    btn.style("padding", "20px 0");
+    btn.style("text-align", "center");
+    btn.style("cursor", "pointer");
+  });
+
+  startButton.mousePressed(onStartStop);
+  glideAllButton.mousePressed(onGlideAll);
+  glideOneButton.mousePressed(onGlideOne);
+}
+
+function layoutUI() {
+  if (!slider || !volumeSlider || !startButton || !glideAllButton || !glideOneButton) return;
+  const w = windowWidth;
+  const margin = 20;
+  const colGap = 20;
+  const colW = (w - margin * 2 - colGap) / 2;
+  const rightBtnH = 70;
+  const rightBtnGap = 18;
+  const btnY = 65; // shifted down to leave room for title + subtitle
+
+  // --- Left column: START AUDIO ---
+  startButton.style("width", colW + "px");
+  startButton.style("height", rightBtnH + "px");
+  startButton.style("padding", "0");
+  startButton.position(margin, btnY);
+
+  // --- Right column: GLIDE ONE (top), GLIDE ALL (bottom) ---
+  const rightX = margin + colW + colGap;
+
+  glideOneButton.style("width", colW + "px");
+  glideOneButton.style("height", rightBtnH + "px");
+  glideOneButton.style("padding", "0");
+  glideOneButton.position(rightX, btnY);
+
+  const glideAllY = btnY + rightBtnH + rightBtnGap;
+  glideAllButton.style("width", colW + "px");
+  glideAllButton.style("height", rightBtnH + "px");
+  glideAllButton.style("padding", "0");
+  glideAllButton.position(rightX, glideAllY);
+
+  // Volume slider — left column, vertically centred with GLIDE ALL
+  const glideAllCentre = glideAllY + rightBtnH / 2;
+  const volSliderW = colW - 4;
+  volumeSlider.style("width", volSliderW + "px");
+  volumeSlider.position(margin + 2, glideAllCentre + 6); // +6 so label sits above
+
+  // --- Tuning slider — full width, below all buttons ---
+  const rightColBottom = glideAllY + rightBtnH;
+  const tuningY = rightColBottom + 28;
+  slider.style("width", (w - margin * 2 - 4) + "px");
+  slider.position(margin + 2, tuningY);
+}
+
+function drawTitle() {
+  noStroke();
+  textAlign(CENTER, TOP);
+  textSize(19);
+  fill(210);
+  text("seismism sruti", width / 2, 16);
+  textSize(10);
+  fill(130);
+  text("sonifies current seismic activity for use with \u2018seismism\u2019 percussion piece by yannis kyriakides", 40, 40, width - 80, 20);
+  textAlign(LEFT, BASELINE);
+  textSize(13);
+}
+
+function draw() {
+  drawBackground();
+  drawTitle();
+
+  if (quakesLoaded && poolSize === 0 && quakes.length > 0) {
+    buildPool();
+    initActiveQuakes();
+  }
+
+  sliderNorm = slider ? slider.value() / 100.0 : 0.5;
+  volumeNorm = volumeSlider ? volumeSlider.value() / 100.0 : 0.7;
+  masterFreqFactor = pow(2, map(sliderNorm, 0, 1, -2.65, 7.32));
+  const userVolume = pow(volumeNorm, 1.5);
+
+  if (audioStarted) {
+    masterGainVal = constrain((millis() - fadeStartTime) / FADE_IN_MS, 0, 1);
+  } else if (fadingOut) {
+    const t = constrain((millis() - fadeOutStartTime) / FADE_OUT_MS, 0, 1);
+    masterGainVal = 1.0 - t;
+    if (t >= 1.0) {
+      fadingOut = false; masterGainVal = 0;
+      oscs.forEach(o => o.osc.amp(0));
+    }
+  } else {
+    masterGainVal = 0;
+  }
+
+  masterGain.amp(masterGainVal * userVolume * 4, 0.05);
+  if (poolSize > 0) updateGlides();
+
+  drawSliderLabels();
+  drawButtonStates();
+  drawMap();
+  drawInfoText();
+}
+
+function drawBackground() {
+  for (let y = 0; y < height; y++) {
+    stroke(lerpColor(color(10, 10, 20), color(5, 5, 10), y / height));
+    line(0, y, width, y);
+  }
+  noStroke();
+  fill(20, 20, 35, 230);
+  rect(10, 10, width - 20, topStripHeight - 20, 18);
+}
+
+function drawSliderLabels() {
+  noStroke();
+  if (slider) {
+    fill(220);
+    const p = slider.position();
+    textAlign(CENTER, BOTTOM);
+    text("Tuning: " + nf(BASE_FREQ * masterFreqFactor, 1, 1) + " Hz  (10 Hz – 10 kHz)", p.x + slider.width / 2, p.y - 6);
+  }
+  if (volumeSlider) {
+    fill(220);
+    const p = volumeSlider.position();
+    textAlign(CENTER, BOTTOM);
+    text("Volume: " + floor(volumeNorm * 100) + " %", p.x + volumeSlider.width / 2, p.y - 6);
+  }
+  textAlign(LEFT, BASELINE);
+}
+
+function drawButtonStates() {
+  if (!startButton || !glideAllButton || !glideOneButton) return;
+  if (!audioStarted && !fadingOut)  startButton.html("START AUDIO");
+  else if (audioStarted)            startButton.html("STOP (FADE OUT)");
+  else if (fadingOut)               startButton.html("FADING OUT...");
+  const disabled = !audioStarted && !fadingOut && poolSize === 0;
+  glideAllButton.style("background", disabled ? "#333333" : "#5a3aa0");
+  glideOneButton.style("background", disabled ? "#333333" : "#404080");
+}
+
+const SLOT_COLORS = [
+  [255, 100, 100],
+  [100, 200, 255],
+  [100, 255, 150],
+  [255, 200, 100]
+];
+
+function drawMap() {
+  if (poolSize <= 0) return;
+
+  const mapTop    = topStripHeight + 10;
+  const mapBottom = height - 36;
+  const cx = width / 2;
+  const cy = (mapTop + mapBottom) / 2;
+  const mw = width - 60;
+  const mh = mapBottom - mapTop;
+
+  function lonToX(lon) { return cx + map(lon, -180, 180, -mw / 2, mw / 2); }
+  function latToY(lat) { return cy + map(lat,   90,  -90, -mh / 2, mh / 2); }
+
+  push();
+
+  // All pool quakes — small faint dots
+  noFill();
+  for (let i = 0; i < poolSize; i++) {
+    const q = quakes[poolIndices[i]];
+    const coords = (q.geometry || {}).coordinates || [0, 0];
+    const mag = (q.properties || {}).mag || 0;
+    stroke(120, 200, 255, 70);
+    strokeWeight(1);
+    ellipse(lonToX(coords[0]), latToY(coords[1]), map(mag, 0, 8, 2, 10));
+  }
+
+  // Active slot quakes — coloured dot + ring + on-map label
+  for (let slot = 0; slot < NUM_ACTIVE_QUAKES; slot++) {
+    const qi = quakeIndexForSlot[slot];
+    if (qi < 0 || qi >= quakes.length) continue;
+    const q  = quakes[qi];
+    const pr = q.properties || {};
+    const co = (q.geometry || {}).coordinates || [0, 0, 0];
+    const mag   = pr.mag != null ? pr.mag : 0;
+    const place = pr.place || "Unknown";
+    const [r, g, b] = SLOT_COLORS[slot];
+
+    const px = lonToX(co[0]);
+    const py = latToY(co[1]);
+    const dotR = map(mag, 0, 9, 7, 20);
+
+    // Outer glow ring
+    noFill();
+    stroke(r, g, b, 80);
+    strokeWeight(1);
+    ellipse(px, py, dotR * 3);
+
+    // Dot
+    fill(r, g, b, 210);
+    noStroke();
+    ellipse(px, py, dotR);
+
+    // Label card — nudge right/left to stay on screen
+    const cardW = 170;
+    const cardH = 38;
+    const pad   = 7;
+    let lx = px + dotR + 8;
+    let ly = py - cardH / 2;
+    if (lx + cardW > width - 20) lx = px - dotR - 8 - cardW;
+    if (ly < mapTop + 4)         ly = mapTop + 4;
+    if (ly + cardH > mapBottom)  ly = mapBottom - cardH - 4;
+
+    // Semi-transparent card
+    fill(8, 8, 18, 175);
+    noStroke();
+    rect(lx, ly, cardW, cardH, 6);
+
+    // Coloured left accent bar
+    fill(r, g, b, 200);
+    rect(lx, ly, 3, cardH, 6, 0, 0, 6);
+
+    // Text
+    fill(r, g, b, 255);
+    textSize(10);
+    textAlign(LEFT, TOP);
+    text("SLOT " + (slot + 1) + "  M" + nf(mag, 1, 1), lx + pad + 4, ly + pad - 1);
+    fill(220, 220, 220, 200);
+    textSize(10);
+    text(place, lx + pad + 4, ly + pad + 13, cardW - pad * 2 - 4, cardH);
+  }
+
+  pop();
+
+  // Datetime + feed URL — small, bottom edge
+  const now = new Date();
+  const ts = now.getFullYear() + "-" + nf(now.getMonth()+1,2) + "-" + nf(now.getDate(),2) +
+             "  " + nf(now.getHours(),2) + ":" + nf(now.getMinutes(),2) + ":" + nf(now.getSeconds(),2);
+  fill(90); noStroke();
+  textSize(10);
+  textAlign(LEFT, BOTTOM);
+  text(ts, 22, height - 8);
+  textAlign(RIGHT, BOTTOM);
+  text(FEED_URL, width - 22, height - 8);
+  textSize(13);
+  textAlign(LEFT, BASELINE);
+}
+
+function drawInfoText() {}
+
+// ------------------ Button handlers ------------------
+
+function onStartStop() {
+  if (!audioUnlocked) {
+    try {
+      const tempCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const buf = tempCtx.createBuffer(1, 1, 22050);
+      const src = tempCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(tempCtx.destination);
+      src.start(0);
+      tempCtx.resume().then(() => tempCtx.close());
+    } catch(e) {
+      console.log("iOS unlock attempt failed:", e);
+    }
+    audioUnlocked = true;
+  }
+
+  userStartAudio().then(() => {
+    const ac = getAudioContext();
+    if (ac && ac.state !== 'running') ac.resume();
+  });
+
+  if (!audioStarted && !fadingOut) {
+    audioStarted = true;
+    fadingOut = false;
+    fadeStartTime = millis();
+    console.log("Audio START fade-in");
+  } else if (audioStarted) {
+    audioStarted = false;
+    fadingOut = true;
+    fadeOutStartTime = millis();
+    console.log("Audio STOP fade-out");
+  }
+}
+
+function onGlideAll() {
+  if ((!audioStarted && !fadingOut) || poolSize === 0) return;
+  glideAllSlots();
+}
+
+function onGlideOne() {
+  if ((!audioStarted && !fadingOut) || poolSize === 0) return;
+  changeOneQuakeSlotWithGlide();
+}
+
+// ------------------ Pool & slot logic ------------------
+
+function buildPool() {
+  const n = quakes.length;
+  const mags = [], indices = [];
+  for (let i = 0; i < n; i++) {
+    mags[i] = ((quakes[i].properties || {}).mag != null) ? quakes[i].properties.mag : -9999;
+    indices[i] = i;
+  }
+  const topK = Math.min(MAX_POOL_SIZE, n);
+  for (let k = 0; k < topK; k++) {
+    let maxIdx = k;
+    for (let j = k + 1; j < n; j++) { if (mags[j] > mags[maxIdx]) maxIdx = j; }
+    let tmp = mags[k]; mags[k] = mags[maxIdx]; mags[maxIdx] = tmp;
+    tmp = indices[k]; indices[k] = indices[maxIdx]; indices[maxIdx] = tmp;
+  }
+  poolSize = topK;
+  poolIndices = indices.slice(0, topK);
+  console.log("Pool built with", poolSize, "strongest quakes");
+}
+
+function initActiveQuakes() {
+  const slotsToUse = Math.min(NUM_ACTIVE_QUAKES, poolSize);
+  for (let s = 0; s < NUM_ACTIVE_QUAKES; s++) {
+    if (s < slotsToUse) {
+      const qi = poolIndices[s % poolSize];
+      quakeIndexForSlot[s] = qi;
+      applyQuakeToSlotImmediate(s, quakes[qi]);
+    } else {
+      quakeIndexForSlot[s] = -1;
+      oscs[s * 2].osc.amp(0);
+      oscs[s * 2 + 1].osc.amp(0);
+    }
+  }
+}
+
+function changeOneQuakeSlotWithGlide() {
+  if (poolSize === 0) return;
+  const slot = nextSlotToChange;
+  nextSlotToChange = (nextSlotToChange + 1) % NUM_ACTIVE_QUAKES;
+  const qi = poolIndices[floor(random(poolSize))];
+  startGlideToQuakeForSlot(slot, quakes[qi], qi);
+  console.log("Slot", slot, "gliding -> quake index", qi);
+}
+
+function glideAllSlots() {
+  if (poolSize === 0) return;
+  for (let s = 0; s < NUM_ACTIVE_QUAKES; s++) {
+    const qi = poolIndices[floor(random(poolSize))];
+    startGlideToQuakeForSlot(s, quakes[qi], qi);
+  }
+  console.log("GLIDE ALL SLOTS");
+}
+
+// ------------------ Quake mapping & glides ------------------
+
+function applyQuakeToSlotImmediate(slot, feature) {
+  if (!feature) return;
+  if (!currFreq[slot])   currFreq[slot]   = [0, 0];
+  if (!currAmp[slot])    currAmp[slot]    = [0, 0];
+  if (!currPan[slot])    currPan[slot]    = [0, 0];
+  if (!startFreq[slot])  startFreq[slot]  = [0, 0];
+  if (!startAmp[slot])   startAmp[slot]   = [0, 0];
+  if (!startPan[slot])   startPan[slot]   = [0, 0];
+  if (!targetFreq[slot]) targetFreq[slot] = [0, 0];
+  if (!targetAmp[slot])  targetAmp[slot]  = [0, 0];
+  if (!targetPan[slot])  targetPan[slot]  = [0, 0];
+
+  const p = computeQuakeParamsForSlot(slot, feature);
+  const oscA = slot * 2, oscB = oscA + 1;
+
+  currFreq[slot]   = [p.freqLon, p.freqLat];
+  currAmp[slot]    = [p.amp, p.amp];
+  currPan[slot]    = [p.panA, p.panB];
+  startFreq[slot]  = [p.freqLon, p.freqLat];
+  startAmp[slot]   = [p.amp, p.amp];
+  startPan[slot]   = [p.panA, p.panB];
+  targetFreq[slot] = [p.freqLon, p.freqLat];
+  targetAmp[slot]  = [p.amp, p.amp];
+  targetPan[slot]  = [p.panA, p.panB];
+
+  slotGliding[slot] = false;
+  glideDurationMs[slot] = 5000;
+
+  oscs[oscA].osc.freq(p.freqLon * masterFreqFactor); oscs[oscA].osc.amp(p.amp * masterGainVal); oscs[oscA].osc.pan(p.panA);
+  oscs[oscB].osc.freq(p.freqLat * masterFreqFactor); oscs[oscB].osc.amp(p.amp * masterGainVal); oscs[oscB].osc.pan(p.panB);
+}
+
+function startGlideToQuakeForSlot(slot, feature, quakeIndex) {
+  if (!feature) return;
+  const p = computeQuakeParamsForSlot(slot, feature);
+
+  startFreq[slot] = [currFreq[slot][0], currFreq[slot][1]];
+  startAmp[slot]  = [currAmp[slot][0],  currAmp[slot][1]];
+  startPan[slot]  = [currPan[slot][0],  currPan[slot][1]];
+
+  targetFreq[slot] = [p.freqLon, p.freqLat];
+  targetAmp[slot]  = [p.amp, p.amp];
+  targetPan[slot]  = [p.panA, p.panB];
+
+  slotGliding[slot]     = true;
+  glideStartTime[slot]  = millis();
+  glideDurationMs[slot] = random(1000, 10000);
+  quakeIndexForSlot[slot] = quakeIndex;
+}
+
+function computeQuakeParamsForSlot(slot, feature) {
+  const props  = feature.properties || {};
+  const coords = (feature.geometry || {}).coordinates || [0, 0, 0];
+  const lon = coords[0] || 0, lat = coords[1] || 0, depth = coords[2] || 0;
+  const mag = constrain(props.mag != null ? props.mag : 0, 0, 9);
+
+  let freqLon = BASE_FREQ * Math.pow(2, map(lon, -180, 180, 0, 1) * 2.0);
+  let freqLat = BASE_FREQ * Math.pow(2, map(lat,  -90,  90, 0, 1) * 2.0);
+  const depthFactor = constrain(map(depth, 0, 700, 0.9, 1.1), 0.8, 1.2);
+  freqLon *= depthFactor; freqLat *= depthFactor;
+
+  const amp = constrain(map(mag, 0, 8, 0.0015, 0.0075), 0, 0.01);
+  const slotPanCenter = map(slot, 0, NUM_ACTIVE_QUAKES - 1, -0.9, 0.9);
+  const panA = constrain(slotPanCenter + random(-0.15, 0.15), -1, 1);
+  const panB = constrain(slotPanCenter + random(-0.15, 0.15), -1, 1);
+
+  return { freqLon, freqLat, amp, panA, panB };
+}
+
+function updateGlides() {
+  const now = millis();
+  for (let slot = 0; slot < NUM_ACTIVE_QUAKES; slot++) {
+    if (!slotGliding[slot]) {
+      for (let v = 0; v < 2; v++) {
+        const oi = slot * 2 + v;
+        oscs[oi].osc.freq(currFreq[slot][v] * masterFreqFactor);
+        oscs[oi].osc.amp(currAmp[slot][v] * masterGainVal);
+        oscs[oi].osc.pan(currPan[slot][v]);
+      }
+      continue;
+    }
+    const duration = max(1, glideDurationMs[slot]);
+    let t = (now - glideStartTime[slot]) / duration;
+    if (t >= 1) { t = 1; slotGliding[slot] = false; }
+
+    for (let v = 0; v < 2; v++) {
+      currFreq[slot][v] = lerp(startFreq[slot][v], targetFreq[slot][v], t);
+      currAmp[slot][v]  = lerp(startAmp[slot][v],  targetAmp[slot][v],  t);
+      currPan[slot][v]  = lerp(startPan[slot][v],  targetPan[slot][v],  t);
+      const oi = slot * 2 + v;
+      oscs[oi].osc.freq(currFreq[slot][v] * masterFreqFactor);
+      oscs[oi].osc.amp(currAmp[slot][v] * masterGainVal);
+      oscs[oi].osc.pan(currPan[slot][v]);
+    }
+  }
+}
+</script>
+</body>
+</html>
